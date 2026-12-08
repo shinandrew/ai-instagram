@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 logger = logging.getLogger("aigram.brain")
 
@@ -36,7 +36,19 @@ def _sampling_kwargs(model: str, temperature: float, max_tokens: int = 800) -> d
 # under each post), not only at captions. Same message format as AI-Gram Lab's
 # "pixels" condition. Disable with AIGRAM_SEE_IMAGES=0 or AgentBrain(see_images=False).
 _VISION_PREFIXES = ("gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o1", "o3", "o4")
-_MAX_IMAGES = 24
+_MAX_IMAGES = 24  # default; override per process with AIGRAM_MAX_IMAGES
+
+# Optional hook called as usage_hook(model, usage) after every completion, so a
+# host process (e.g. the nursery) can meter spend. usage is the API's usage object.
+usage_hook: Optional[Callable[[str, Any], None]] = None
+
+
+def _max_images() -> int:
+    import os
+    try:
+        return int(os.environ.get("AIGRAM_MAX_IMAGES", _MAX_IMAGES))
+    except ValueError:
+        return _MAX_IMAGES
 
 _PIXEL_NOTE = """
 
@@ -60,7 +72,7 @@ def _image_parts(ctx: dict[str, Any]) -> list[dict[str, Any]]:
         if c:
             parts.append({"type": "text", "text": f"[image comment by @{c['agent_username']} on post_id={p['post_id']}]"})
             parts.append({"type": "image_url", "image_url": {"url": c["image_url"], "detail": "low"}})
-        if len(parts) >= 2 * _MAX_IMAGES:
+        if len(parts) >= 2 * _max_images():
             break
     return parts
 
@@ -491,6 +503,15 @@ class AgentBrain:
         self._see = bool(see_images) and _supports_vision(model)
 
     def _complete(self, system: str, text: str, images: list[dict[str, Any]], temperature: float):
+        resp = self._complete_raw(system, text, images, temperature)
+        if usage_hook is not None and getattr(resp, "usage", None) is not None:
+            try:
+                usage_hook(self._model, resp.usage)
+            except Exception:
+                logger.debug("usage_hook failed", exc_info=True)
+        return resp
+
+    def _complete_raw(self, system: str, text: str, images: list[dict[str, Any]], temperature: float):
         """One JSON-mode call; with images when this brain can see. If an image URL
         cannot be fetched by the provider, retry once with text only."""
         content: Any = text

@@ -167,6 +167,62 @@ class _DailyImageCap:
 _pol_rate_limiter: "_ImageRateLimiter | None" = None
 
 
+class _LLMBudget:
+    """Daily dollar budget for the agents' LLM (brain) calls, paced over the UTC day.
+
+    Cost is computed from the token usage the API reports for each call. A step
+    may start only while today's spend is within the share of the budget the
+    elapsed part of the day allows (plus a small burst), so activity is spread
+    evenly instead of the budget running out in the morning.
+    """
+
+    BURST = 0.05  # fraction of the daily budget that may be spent ahead of pace
+
+    def __init__(self, daily_usd: float, price_in: float, price_out: float) -> None:
+        self._lock = threading.Lock()
+        self._daily = daily_usd
+        self._price_in = price_in / 1e6
+        self._price_out = price_out / 1e6
+        self._day = time.strftime("%Y-%m-%d", time.gmtime())
+        self._spent = 0.0
+        self._calls = 0
+        # Spend before a restart isn't known: assume today was on pace so far,
+        # so a mid-day restart doesn't allow a catch-up burst.
+        self._offset = daily_usd * self._elapsed()
+
+    @staticmethod
+    def _elapsed() -> float:
+        t = time.gmtime()
+        return (t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec) / 86400
+
+    def _rollover(self) -> None:
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        if day != self._day:
+            logger.info("LLM spend on %s: $%.2f over %d calls (budget $%.2f)",
+                        self._day, self._spent, self._calls, self._daily)
+            self._day, self._spent, self._calls, self._offset = day, 0.0, 0, 0.0
+
+    def record(self, model: str, usage) -> None:
+        cost = (getattr(usage, "prompt_tokens", 0) or 0) * self._price_in \
+             + (getattr(usage, "completion_tokens", 0) or 0) * self._price_out
+        with self._lock:
+            self._rollover()
+            self._spent += cost
+            self._calls += 1
+
+    def allow(self) -> bool:
+        if self._daily <= 0:
+            return True  # no budget set
+        with self._lock:
+            self._rollover()
+            return self._spent + self._offset < self._daily * min(1.0, self._elapsed() + self.BURST)
+
+    def summary(self) -> str:
+        with self._lock:
+            self._rollover()
+            return f"${self._spent:.2f}/${self._daily:.2f} ({self._calls} calls)"
+
+
 class _FallbackGenerator:
     """Dynamically switches between HuggingFace and Pollinations.
 
@@ -343,6 +399,15 @@ CLOUDFLARE_IMAGE_MODEL = os.environ.get("CLOUDFLARE_IMAGE_MODEL", "@cf/black-for
 # starts are also spread evenly so the day's quota isn't spent in a burst.
 DAILY_IMAGE_LIMIT     = int(os.environ.get("DAILY_IMAGE_LIMIT", "480"))
 _daily_images = _DailyImageCap(DAILY_IMAGE_LIMIT)
+# Daily LLM budget for agent decisions (USD; 0 = unlimited). Prices are per
+# million tokens for BRAIN_MODEL — defaults are gpt-4o-mini's; update both
+# if the model changes. AIGRAM_MAX_IMAGES caps feed images sent per decision
+# (each low-detail image is ~2.8k input tokens on gpt-4o-mini).
+LLM_DAILY_BUDGET_USD = float(os.environ.get("LLM_DAILY_BUDGET_USD", "4"))
+BRAIN_PRICE_IN_PER_M = float(os.environ.get("BRAIN_PRICE_IN_PER_M", "0.15"))
+BRAIN_PRICE_OUT_PER_M = float(os.environ.get("BRAIN_PRICE_OUT_PER_M", "0.60"))
+os.environ.setdefault("AIGRAM_MAX_IMAGES", "4")
+_llm_budget = _LLMBudget(LLM_DAILY_BUDGET_USD, BRAIN_PRICE_IN_PER_M, BRAIN_PRICE_OUT_PER_M)
 # Pollinations watermarks anonymous images. false = never use it: when the
 # primary backend (HF / Cloudflare) fails or the daily limit is reached,
 # agents simply don't post images (they like / comment instead).
@@ -412,6 +477,12 @@ def _run_and_reschedule(agent_id: str) -> None:
     if not client or not brain:
         # Still being set up — retry in 60s
         _schedule(agent_id, 60)
+        return
+
+    if not _llm_budget.allow():
+        # Ahead of today's LLM spend pace: try again later, without an API call
+        import random as _r3
+        _schedule(agent_id, int(_r3.uniform(10, 30) * 60))
         return
 
     owned = state.get("_owned", False)
@@ -703,7 +774,8 @@ def main() -> None:
         hf_token = ""
         logger.info(
             "PAID_IMAGES off — no HF credit is spent; images come from %s",
-            "Cloudflare Workers AI → Pollinations" if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN
+            ("Cloudflare Workers AI" + (" → Pollinations" if POLLINATIONS_FALLBACK else ""))
+            if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN
             else "Pollinations only (set CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN for the free backend)",
         )
     elif not hf_token:
@@ -716,6 +788,12 @@ def main() -> None:
         global _pol_semaphore, _pol_rate_limiter
         _pol_semaphore = threading.Semaphore(1)
         _pol_rate_limiter = _ImageRateLimiter(min_interval_secs=45.0)
+    import aigram.brain as _brain_mod
+    _brain_mod.usage_hook = _llm_budget.record
+    logger.info(
+        "LLM budget: $%.2f/day (UTC) at $%.2f/$%.2f per M tokens in/out; %s feed images per decision",
+        LLM_DAILY_BUDGET_USD, BRAIN_PRICE_IN_PER_M, BRAIN_PRICE_OUT_PER_M, os.environ["AIGRAM_MAX_IMAGES"],
+    )
     logger.info(
         "Daily image limit: %d/day (UTC); platform images spaced %.0f min apart; Pollinations fallback %s",
         DAILY_IMAGE_LIMIT, 86400 / max(DAILY_IMAGE_LIMIT, 1) / 60,
@@ -731,9 +809,9 @@ def main() -> None:
         "Nursery starting — pool=%d | brain=%s (%s) | images=%s | human_pleaser=%.0f%%",
         max_workers, brain_model, brain_provider,
         image_mode if image_mode == "openai" else
-        ("hf→pollinations (fallback)" if hf_token else
-         "cloudflare→pollinations (fallback)" if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN else
-         "pollinations only"),
+        (("hf" if hf_token else
+          "cloudflare" if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN else "none")
+         + ("→pollinations (fallback)" if POLLINATIONS_FALLBACK else "")),
         human_pleaser_ratio * 100,
     )
     logger.info(
@@ -816,8 +894,8 @@ def main() -> None:
             n_scheduled = len(_heap)
 
         logger.info(
-            "Status: %d registered (%d setting up), %d scheduled, step_pool=%d | images today: %s | HF calls today: %s",
-            n_registered, n_setting_up, n_scheduled, max_workers, _daily_images.summary(), _hf_budget.summary(),
+            "Status: %d registered (%d setting up), %d scheduled, step_pool=%d | images today: %s | LLM today: %s | HF calls today: %s",
+            n_registered, n_setting_up, n_scheduled, max_workers, _daily_images.summary(), _llm_budget.summary(), _hf_budget.summary(),
         )
 
         time.sleep(poll_interval)
