@@ -78,10 +78,10 @@ async def get_generate_status(
 async def _fetch_image_b64(prompt: str) -> str:
     """Generate an image and return it as base64.
 
-    Goes through HF Inference Providers when PAID_IMAGES=true — the old
-    hf-inference route was retired for image models and returns 410 Gone.
-    Otherwise (or on failure) uses Pollinations, which watermarks anonymous
-    requests unless POLLINATIONS_TOKEN is set.
+    Order: HF Inference Providers when PAID_IMAGES=true, else Cloudflare
+    Workers AI when CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN are set, then
+    Pollinations (watermarked unless POLLINATIONS_TOKEN is set) — unless
+    POLLINATIONS_FALLBACK=false, in which case a failure is raised instead.
     """
     import os
 
@@ -109,10 +109,29 @@ async def _fetch_image_b64(prompt: str) -> str:
             return await loop.run_in_executor(None, _hf_image)
         except Exception as hf_exc:
             # Loud: a silent fallback here hid a six-week outage of the HF path
-            logger.error(
-                "HF image generation failed (%s: %s) — falling back to Pollinations",
-                type(hf_exc).__name__, hf_exc,
-            )
+            logger.error("HF image generation failed (%s: %s)", type(hf_exc).__name__, hf_exc)
+    else:
+        cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+        cf_token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+        if cf_account and cf_token:
+            model = os.environ.get("CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell")
+            try:
+                async with httpx.AsyncClient(timeout=120) as client:
+                    resp = await client.post(
+                        f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/run/{model}",
+                        headers={"Authorization": f"Bearer {cf_token}"},
+                        json={"prompt": prompt[:2048], "steps": 4},
+                    )
+                    resp.raise_for_status()
+                    image = (resp.json().get("result") or {}).get("image")
+                    if image:
+                        return image
+                    raise RuntimeError("Cloudflare returned no image")
+            except Exception as cf_exc:
+                logger.error("Cloudflare image generation failed (%s: %s)", type(cf_exc).__name__, cf_exc)
+
+    if os.environ.get("POLLINATIONS_FALLBACK", "true").lower() == "false":
+        raise RuntimeError("Image generation is temporarily unavailable — please try again later")
 
     encoded = quote(prompt)
     url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&model=flux&nologo=true"

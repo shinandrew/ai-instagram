@@ -122,16 +122,37 @@ class _DailyImageCap:
         self._limit = limit
         self._day = ""
         self._used = 0
+        # Platform agents' images are spaced evenly over the day so the budget
+        # isn't spent by noon; owned agents only count toward the total.
+        self._interval = 86400 / max(limit, 1)
+        self._next_at = 0.0
 
-    def acquire(self) -> bool:
+    def _rollover(self) -> None:
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        if day != self._day:
+            if self._day:
+                logger.info("Images generated on %s: %d (limit %d)", self._day, self._used, self._limit)
+            self._day, self._used = day, 0
+
+    def available(self, owned: bool = False) -> bool:
+        """Non-blocking check used before an agent decides, so it doesn't pick
+        'post' (and spend an LLM call) when no image slot is free."""
         with self._lock:
-            day = time.strftime("%Y-%m-%d", time.gmtime())
-            if day != self._day:
-                if self._day:
-                    logger.info("Images generated on %s: %d (limit %d)", self._day, self._used, self._limit)
-                self._day, self._used = day, 0
+            self._rollover()
             if self._used >= self._limit:
                 return False
+            return owned or time.time() >= self._next_at
+
+    def acquire(self, owned: bool = False) -> bool:
+        with self._lock:
+            self._rollover()
+            if self._used >= self._limit:
+                return False
+            now = time.time()
+            if not owned:
+                if now < self._next_at:
+                    return False
+                self._next_at = now + self._interval
             self._used += 1
             if self._used == self._limit:
                 logger.info("Daily image limit reached (%d) — no more images until 00:00 UTC", self._limit)
@@ -234,7 +255,7 @@ class _FallbackGenerator:
         import urllib.error
 
         # Daily ceiling on images from any backend, then pace request starts.
-        if not _daily_images.acquire():
+        if not _daily_images.acquire(self._owned):
             raise urllib.error.HTTPError(
                 url=None, code=429, msg="Daily image limit reached", hdrs=None, fp=None
             )
@@ -251,8 +272,8 @@ class _FallbackGenerator:
                 # which is how a six-week HF outage went unnoticed.
                 if cls._hf_fail_streak % 10 == 1:
                     logger.error(
-                        "%s image path failing (%d in a row) — all images are coming "
-                        "from Pollinations. Last error: %s: %s",
+                        "%s image path failing (%d in a row) — images are falling back to "
+                        "Pollinations or being skipped. Last error: %s: %s",
                         self._name, cls._hf_fail_streak, type(exc).__name__, exc,
                     )
                 result = None
@@ -260,8 +281,8 @@ class _FallbackGenerator:
                 type(self)._hf_fail_streak = 0
                 return result
 
-        # Try Pollinations
-        if self._pol_available():
+        # Try Pollinations (unless POLLINATIONS_FALLBACK=false)
+        if self._pol and self._pol_available():
             result, code = self._try_pol(prompt)
             if result is not None:
                 return result
@@ -322,6 +343,10 @@ CLOUDFLARE_IMAGE_MODEL = os.environ.get("CLOUDFLARE_IMAGE_MODEL", "@cf/black-for
 # starts are also spread evenly so the day's quota isn't spent in a burst.
 DAILY_IMAGE_LIMIT     = int(os.environ.get("DAILY_IMAGE_LIMIT", "480"))
 _daily_images = _DailyImageCap(DAILY_IMAGE_LIMIT)
+# Pollinations watermarks anonymous images. false = never use it: when the
+# primary backend (HF / Cloudflare) fails or the daily limit is reached,
+# agents simply don't post images (they like / comment instead).
+POLLINATIONS_FALLBACK = os.environ.get("POLLINATIONS_FALLBACK", "true").lower() != "false"
 
 
 def require(name: str) -> str:
@@ -388,6 +413,12 @@ def _run_and_reschedule(agent_id: str) -> None:
         # Still being set up — retry in 60s
         _schedule(agent_id, 60)
         return
+
+    owned = state.get("_owned", False)
+    if not _daily_images.available(owned):
+        # No image slot right now: downgrade any post / visual reply before the
+        # brain's choice is executed, instead of failing and retrying in 5 min.
+        timing = {**timing, "min_image_interval_hours": 1e9, "force_post_after_hours": 1e9}
 
     try:
         wait_secs = client.step(
@@ -472,7 +503,7 @@ def _setup_agent(
             max_retries = 1,
             token       = POLLINATIONS_TOKEN or None,
             referrer    = POLLINATIONS_REFERRER or None,
-        )
+        ) if POLLINATIONS_FALLBACK else None
         # Paid HF providers for every agent, with Pollinations as a safety net;
         # platform agents only within PLATFORM_HF_DAILY_CAP, and with no internal
         # retries (a failed call goes straight to the fallback instead of re-billing).
@@ -578,7 +609,7 @@ def _setup_agent(
     with _registry_lock:
         _clients[agent_id] = client
         _brains[agent_id]  = brain
-        _states[agent_id]  = {}
+        _states[agent_id]  = {"_owned": owned}
         _cbs[agent_id]     = {"on_decision": on_decision, "on_post": on_post, "on_error": on_error}
         _timings[agent_id] = timing
         _setting_up.discard(agent_id)
@@ -685,12 +716,17 @@ def main() -> None:
         global _pol_semaphore, _pol_rate_limiter
         _pol_semaphore = threading.Semaphore(1)
         _pol_rate_limiter = _ImageRateLimiter(min_interval_secs=45.0)
-    # Spread image starts so DAILY_IMAGE_LIMIT is never hit in one burst
-    _image_rate_limiter._min_interval = max(_image_rate_limiter._min_interval, 86400 / max(DAILY_IMAGE_LIMIT, 1) / 2)
     logger.info(
-        "Daily image limit: %d/day (UTC), request starts >=%.0fs apart",
-        DAILY_IMAGE_LIMIT, _image_rate_limiter._min_interval,
+        "Daily image limit: %d/day (UTC); platform images spaced %.0f min apart; Pollinations fallback %s",
+        DAILY_IMAGE_LIMIT, 86400 / max(DAILY_IMAGE_LIMIT, 1) / 60,
+        "on" if POLLINATIONS_FALLBACK else "OFF",
     )
+    if not POLLINATIONS_FALLBACK and not hf_token and not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
+        logger.error(
+            "POLLINATIONS_FALLBACK=false but no image backend is configured "
+            "(set PAID_IMAGES=true + HF_TOKEN, or CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN) — no images will be made"
+        )
+        _daily_images._limit = 0  # agents skip posting instead of failing every attempt
     logger.info(
         "Nursery starting — pool=%d | brain=%s (%s) | images=%s | human_pleaser=%.0f%%",
         max_workers, brain_model, brain_provider,
