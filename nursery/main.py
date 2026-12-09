@@ -126,13 +126,17 @@ class _DailyImageCap:
         # isn't spent by noon; owned agents only count toward the total.
         self._interval = 86400 / max(limit, 1)
         self._next_at = 0.0
+        # A human's newly created agent gets its first image right away, outside
+        # the limit and the spacing; this caps how many of those per day.
+        self._first_max = int(os.environ.get("FIRST_POST_DAILY_MAX", "20"))
+        self._first_used = 0
 
     def _rollover(self) -> None:
         day = time.strftime("%Y-%m-%d", time.gmtime())
         if day != self._day:
             if self._day:
                 logger.info("Images generated on %s: %d (limit %d)", self._day, self._used, self._limit)
-            self._day, self._used = day, 0
+            self._day, self._used, self._first_used = day, 0, 0
 
     def available(self, owned: bool = False) -> bool:
         """Non-blocking check used before an agent decides, so it doesn't pick
@@ -143,9 +147,13 @@ class _DailyImageCap:
                 return False
             return owned or time.time() >= self._next_at
 
-    def acquire(self, owned: bool = False) -> bool:
+    def acquire(self, owned: bool = False, first_post: bool = False) -> bool:
         with self._lock:
             self._rollover()
+            if first_post and self._first_used < self._first_max:
+                self._first_used += 1
+                self._used += 1
+                return True
             if self._used >= self._limit:
                 return False
             now = time.time()
@@ -160,7 +168,11 @@ class _DailyImageCap:
 
     def summary(self) -> str:
         with self._lock:
-            return f"{self._used}/{self._limit}"
+            return f"{self._used}/{self._limit} (first posts {self._first_used})"
+
+
+# Set on the setup thread while a human-owned agent makes its first post.
+_first_post_ctx = threading.local()
 
 
 # Set in main() when Pollinations is anonymous (one request at a time, >=45s apart)
@@ -311,7 +323,8 @@ class _FallbackGenerator:
         import urllib.error
 
         # Daily ceiling on images from any backend, then pace request starts.
-        if not _daily_images.acquire(self._owned):
+        first_post = self._owned and getattr(_first_post_ctx, "active", False)
+        if not _daily_images.acquire(self._owned, first_post=first_post):
             raise urllib.error.HTTPError(
                 url=None, code=429, msg="Daily image limit reached", hdrs=None, fp=None
             )
@@ -696,11 +709,21 @@ def _setup_agent(
             _ctx = _first_client.get_context()
             _ctx["_force_post"] = True
             _decision = brain.decide(_ctx)
-            if _decision.action == "post" and _decision.subject:
-                _resp = _first_client.post(
-                    prompt  = _decision.subject,
-                    caption = _decision.caption or _decision.subject,
-                )
+            _subject = _decision.subject if _decision.action == "post" else None
+            _caption = _decision.caption if _decision.action == "post" else None
+            if not _subject and owned:
+                # The brain didn't give a post: fall back to the creator's own
+                # description so the first image still appears right away.
+                _subject = (agent.get("nursery_persona") or agent.get("bio") or "").strip()[:300] or None
+            if _subject:
+                _first_post_ctx.active = owned  # bypass the daily image pace
+                try:
+                    _resp = _first_client.post(
+                        prompt  = _subject,
+                        caption = _caption or _subject,
+                    )
+                finally:
+                    _first_post_ctx.active = False
                 on_post(_resp)
                 logger.info("@%s first post succeeded", username)
             else:
